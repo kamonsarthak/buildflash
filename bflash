@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+base="${BUILDFLASH_HOME:-$HOME/.buildflash}/launcher"
+platform=$(uname -s):$(uname -m)
+case "$platform" in
+  Darwin:arm64) target=darwin-arm64; sum=ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd ;;
+  Darwin:x86_64) target=darwin-x64; sum=977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7 ;;
+  Linux:aarch64|Linux:arm64) target=linux-arm64; sum=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8 ;;
+  Linux:x86_64) target=linux-x64; sum=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2 ;;
+  *) echo "bflash: no launcher runtime for $platform" >&2; exit 1 ;;
+esac
+name=node-v24.22.3-$target
+pointer=$base/$name.path
+if [ ! -f "$pointer" ]; then
+  umask 077
+  mkdir -p "$base"
+  stage=$(mktemp -d "$base/.stage.XXXXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  trap 'exit 1' HUP INT TERM
+  echo 'Preparing the private Buildflash runtime...' >&2
+  url=https://nodejs.org/dist/v24.22.3/$name.tar.gz
+  if command -v curl >/dev/null 2>&1; then
+    curl -fqL --retry 2 --max-time 240 -o "$stage/node.tgz" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$stage/node.tgz" "$url"
+  else
+    echo 'bflash: the portable bootstrap has no OS downloader available on this machine.' >&2; exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then digest=$(sha256sum "$stage/node.tgz")
+  else digest=$(shasum -a 256 "$stage/node.tgz"); fi
+  [ "${digest%% *}" = "$sum" ] || { echo 'bflash: launcher checksum mismatch' >&2; exit 1; }
+  tar -xzf "$stage/node.tgz" -C "$stage"
+  ready=$(mktemp -d "$base/.runtime.XXXXXXXX")
+  mv "$stage/$name" "$ready/runtime"
+  printf '%s\n' "$ready/runtime" > "$stage/path"
+  if ! ln "$stage/path" "$pointer" 2>/dev/null; then
+    [ -f "$pointer" ] || exit 1
+    rm -rf "$ready"
+  fi
+  rm -rf "$stage"; trap - EXIT HUP INT TERM
+fi
+IFS= read -r dest < "$pointer"
+exec "$dest/bin/node" "$root/bin/bflash.js" "$@"

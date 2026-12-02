@@ -1,0 +1,1 @@
+{"name":"example/fixture","require":{"php":">=8.1"},"scripts":{"start":"@php main.php"}}
