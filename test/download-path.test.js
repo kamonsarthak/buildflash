@@ -20,7 +20,7 @@ test('cold CLI provisions an absent Python, installs with real pip, launches and
     // the real create/run arguments and exposes a real interpreter to Buildflash.
     const script='#!'+process.execPath+'\n'+[
       "const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');",
-      "const args=process.argv.slice(2), i=args.indexOf('-p'), prefix=args[i+1], bin=path.join(prefix,'bin');",
+      "const args=process.argv.slice(2).filter((a,n,all)=>a!=='--no-rc'||n>all.indexOf('-p')), i=args.indexOf('-p'), prefix=args[i+1], bin=path.join(prefix,'bin');",
       "if(args[0]==='create'){if(!args.includes('python')||!args.includes('pip'))process.exit(7);fs.mkdirSync(bin,{recursive:true});fs.symlinkSync("+JSON.stringify(hostPython)+",path.join(bin,'python'));}",
       "else if(args[0]==='run'){const node=args[i+2];const r=cp.spawnSync(node,args.slice(i+3),{env:{...process.env,PATH:bin},stdio:'inherit'});process.exit(r.status??1);}",
       "else process.exit(4);"

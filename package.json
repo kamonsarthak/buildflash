@@ -1,12 +1,12 @@
 {
   "name": "buildflash",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run a repo with one command. Buildflash detects its stack, installs the tools and dependencies it needs, and starts the app.",
   "bin": { "bflash": "bin/bflash.js" },
   "engines": { "node": ">=22.13.0" },
   "files": ["bin", "lib", "vendor", "bootstrap", "README.md"],
   "scripts": { "test": "node --test test/*.test.js" },
-  "keywords": ["cli", "toolchain", "repository", "developer-tools"],
+  "keywords": ["cli", "toolchain", "repository", "developer-tools", "runner", "zero-config"],
   "repository": { "type": "git", "url": "git+https://github.com/kamonsarthak/buildflash.git" },
   "author": "kamonsarthak",
   "license": "MIT"

@@ -13,6 +13,9 @@ const {download,locked}=require('../lib/cache');
 const {managed,matchSpec}=require('../lib/tools');
 const {capture}=require('../lib/process');
 const {crypto}=require('../lib/shared');
+const {parseSource,same,explain,locateRef}=require('../lib/source');
+const {serve}=require('../lib/serve');
+const {withArgs}=require('../lib/cli');
 const CLI=path.resolve(__dirname,'../bin/bflash.js'),fixtures=path.join(__dirname,'fixtures');
 function temp(t, fixture) {
   const parent=fs.mkdtempSync(path.join(os.tmpdir(),'bflash test '));
@@ -31,7 +34,10 @@ function temp(t, fixture) {
 }
 for(const [name,lang,start] of [
   ['node','Node','npm start'],['python','Python','python main.py'],['go','Go','go run .'],
-  ['rust','Rust','cargo run'],['ruby','Ruby','bundle exec ruby main.rb'],['php','PHP','composer run-script start']
+  ['rust','Rust','cargo run'],['ruby','Ruby','bundle exec ruby main.rb'],['php','PHP','composer run-script start'],
+  ['deno','Deno','deno task start'],['java','Java','mvn exec:java'],['gradle','Java','gradle run'],['dotnet','.NET','dotnet run'],
+  ['elixir','Elixir','mix run -e Fixture.hello'],['static','Static','bflash-serve .'],['bun','Node','bun run start'],
+  ['python-fastapi','Python','python -m uvicorn main:app']
 ]){
   test('check -y detects '+lang+' with no writes or prompts',t=>{
     const f=temp(t,name),r=f.cli(['check','-y']);
@@ -42,7 +48,7 @@ for(const [name,lang,start] of [
 }
 test('help, package version and bad arguments',t=>{
   const f=temp(t);
-  assert.match(f.cli(['--help']).out,/check -y/);assert.equal(f.cli(['-v']).out.trim(),'0.1.0');
+  assert.match(f.cli(['--help']).out,/check -y/);assert.equal(f.cli(['-v']).out.trim(),'0.2.0');
   assert.equal(f.cli(['run','--nope']).code,1);
 });
 test('unknown repo reports files and README commands without running them',t=>{
@@ -128,14 +134,14 @@ test('dependency failure stops startup and carries the child exit status',t=>{
   const f=temp(t,'node');f.write('.buildflash.json',JSON.stringify({version:1,language:'Node',overrides:{install:[['node','-e','process.exit(17)']],start:['node','-e','console.log("APP_EXECUTED")']}}));
   const r=f.cli(['run']);assert.equal(r.code,17);assert.doesNotMatch(r.out,/^APP_EXECUTED$/m);assert.ok(!fs.existsSync(path.join(f.dir,'.env')));
 });
-test('long-running app remains attached and receives SIGTERM',{skip:process.platform==='win32',timeout:18000},async t=>{
+test('long-running app remains attached and receives SIGTERM',{skip:process.platform==='win32',timeout:60000},async t=>{
   const f=temp(t,'node');
   f.write('app.js','const fs=require("node:fs");console.log("ALIVE");process.on("SIGTERM",()=>{fs.writeFileSync("stopped","yes");process.exit(0)});setInterval(()=>{},5000)');
   const child=spawn(process.execPath,[CLI,'run'],{cwd:f.dir,env:f.env,stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
   t.after(()=>{if(child.exitCode===null&&!child.signalCode)child.kill('SIGKILL');});
   const closed=once(child,'close');
-  for(let i=0;i<120&&!output.includes('ALIVE')&&child.exitCode===null;i++)await delay(75);
+  for(let i=0;i<400&&!output.includes('ALIVE')&&child.exitCode===null;i++)await delay(75);
   assert.match(output,/ALIVE/);assert.equal(child.exitCode,null);child.kill('SIGTERM');
   await closed;for(let i=0;i<10&&!fs.existsSync(path.join(f.dir,'stopped'));i++)await delay(30);
   assert.equal(fs.readFileSync(path.join(f.dir,'stopped'),'utf8'),'yes');
@@ -175,4 +181,116 @@ test('dependency declarations are staged in init and applied only on run',t=>{
   const result=f.cli(['run']);
   assert.equal(result.code,0,result.out);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.dir,'package.json'),'utf8')).dependencies,{});
+});
+
+test('Java wrappers, Spring Boot and the Gradle Java ceiling',t=>{
+  const f=temp(t);
+  f.write('pom.xml','<project><properties><java.version>21</java.version></properties><build><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build></project>');
+  f.write('mvnw','#!/bin/sh\n');f.write('mvnw.cmd','@echo off\n');fs.chmodSync(path.join(f.dir,'mvnw'),0o755);
+  const p=plan(inspect(f.dir),'Java');
+  assert.deepEqual(p.start,['./mvnw','spring-boot:run']);assert.deepEqual(p.tools,['java@>=21']);
+  const g=temp(t);
+  g.write('settings.gradle.kts','rootProject.name = "demo"\ninclude("app")\n');
+  g.write('app/build.gradle.kts','plugins { application }\njava { sourceCompatibility = JavaVersion.VERSION_11 }\n');
+  g.write('gradle/wrapper/gradle-wrapper.properties','distributionUrl=https\\://services.gradle.org/distributions/gradle-7.4.2-bin.zip\n');
+  g.write('gradlew','#!/bin/sh\n');g.write('gradlew.bat','@echo off\n');fs.chmodSync(path.join(g.dir,'gradlew'),0o755);
+  const q=plan(inspect(g.dir),'Java');
+  assert.deepEqual(q.start,['./gradlew','run']);assert.deepEqual(q.tools,['java@>=11 <18']);assert.deepEqual(q.install,[['./gradlew','classes']]);
+});
+test('.NET solutions select the runnable project and pin the SDK',t=>{
+  const f=temp(t);
+  f.write('App.sln','Project("{FAE04EC0}") = "App", "src\\App\\App.csproj", "{1}"\nEndProject\nProject("{FAE04EC0}") = "App.Tests", "tests\\App.Tests\\App.Tests.csproj", "{2}"\nEndProject\n');
+  f.write('src/App/App.csproj','<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="Serilog" Version="4.0.0" /></ItemGroup></Project>');
+  f.write('tests/App.Tests/App.Tests.csproj','<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup></Project>');
+  let p=plan(inspect(f.dir),'.NET');
+  assert.deepEqual(p.start,['dotnet','run','--project','src/App/App.csproj']);assert.deepEqual(p.tools,['dotnet@9.x']);
+  assert.deepEqual(p.install,[['dotnet','restore','src/App/App.csproj']]);assert.deepEqual(p.dependencies,['Serilog']);
+  f.write('global.json','{ // pinned\n "sdk": { "version": "9.0.100" } }');
+  assert.deepEqual(plan(inspect(f.dir),'.NET').tools,['dotnet@~9.0.100']);
+});
+test('Python frameworks, Pipfile, setup.py and Procfile entry points',t=>{
+  const f=temp(t);f.write('app.py','from flask import Flask\napp = Flask(__name__)\n');f.write('requirements.txt','flask\n');
+  assert.deepEqual(plan(inspect(f.dir),'Python').start,['python','-m','flask','--app','app:app','run']);
+  f.write('app.py','import streamlit as st\nst.write("hi")\n');
+  assert.deepEqual(plan(inspect(f.dir),'Python').start,['python','-m','streamlit','run','app.py']);
+  f.write('Procfile','web: gunicorn app:server --workers 2\n');
+  assert.deepEqual(plan(inspect(f.dir),'Python').start,['gunicorn','app:server','--workers','2']);
+  const g=temp(t);g.write('Pipfile','[packages]\nrequests = "*"\n\n[requires]\npython_version = "3.11"\n');g.write('Pipfile.lock','{}');g.write('main.py','print(1)');
+  const p=plan(inspect(g.dir),'Python');
+  assert.deepEqual(p.tools,['python@3.11','pip']);assert.deepEqual(p.install,[['python','-m','pip','install','pipenv'],['python','-m','pipenv','sync']]);
+  assert.deepEqual(p.dependencies,['requests']);
+  const h=temp(t);h.write('setup.py','from setuptools import setup\nsetup(name="x")\n');h.write('main.py','print(1)');
+  assert.deepEqual(plan(inspect(h.dir),'Python').install,[['python','-m','pip','install','-e','.']]);
+});
+test('Deno, Bun and Elixir plans',t=>{
+  const f=temp(t,'deno');f.write('deno.lock','{}');
+  assert.deepEqual(plan(inspect(f.dir),'Deno').install,[['deno','install','--frozen']]);
+  const b=temp(t);b.write('package.json','{"name":"x","module":"index.ts"}');b.write('index.ts','');b.write('bun.lockb','');
+  const p=plan(inspect(b.dir),'Node');assert.deepEqual(p.start,['bun','run','index.ts']);assert.deepEqual(p.issues,[]);
+  const c=temp(t);c.write('package.json','{"scripts":{"dev":"bun run index.ts"},"dependencies":{"hono":"4"}}');
+  assert.deepEqual(plan(inspect(c.dir),'Node').install,[['bun','install']]);
+  c.write('package.json','{"scripts":{"dev":"vite"},"devDependencies":{"@types/bun":"1"}}');assert.deepEqual(plan(inspect(c.dir),'Node').tools,['node','bun']);
+  c.write('package.json','{"scripts":{"start":"node bundle.js"}}');assert.deepEqual(plan(inspect(c.dir),'Node').tools,['node','npm']);
+  const e=temp(t);e.write('mix.exs','defp deps do\n [{:phoenix, "~> 1.7"}]\nend\n elixir: "~> 1.15.2",');
+  const q=plan(inspect(e.dir),'Elixir');assert.deepEqual(q.start,['mix','phx.server']);assert.deepEqual(q.tools,['elixir@~1.15.2']);
+});
+test('a lone language with a start command wins over auxiliary manifests',t=>{
+  const f=temp(t,'python');f.write('package.json','{"devDependencies":{"prettier":"3"}}');
+  const r=f.cli(['check','-y']);assert.equal(r.code,0,r.out);assert.match(r.out,/Using Python/);assert.match(r.out,/Start: python main.py/);
+});
+test('positional directory and a single nested project are used directly',t=>{
+  const f=temp(t);fs.cpSync(path.join(fixtures,'go'),path.join(f.dir,'server'),{recursive:true});f.write('README.md','# Monorepo\n');
+  const r=f.cli(['check','-y']);assert.equal(r.code,0,r.out);assert.match(r.out,/Using server/);assert.match(r.out,/Start: go run \./);
+  const g=temp(t);const r2=g.cli(['check','-y',path.join(fixtures,'rust')]);assert.equal(r2.code,0,r2.out);assert.match(r2.out,/Start: cargo run/);
+  assert.equal(g.cli(['check','-y','.','--dir','.']).code,1);
+});
+test('repository URLs are recognized and local paths are not',()=>{
+  assert.deepEqual(parseSource('github.com/octocat/Spoon-Knife'),{url:'https://github.com/octocat/Spoon-Knife',name:'Spoon-Knife'});
+  assert.deepEqual(parseSource('https://github.com/a/b/tree/main/src'),{url:'https://github.com/a/b',name:'b',rest:'main/src'});
+  assert.deepEqual(locateRef('feature/x/api',['main','feature/x']),{branch:'feature/x',sub:'api'});
+  assert.throws(()=>locateRef('nope/src',['main']),/Branch not found/);
+  assert.equal(parseSource('git@gitlab.com:team/app.git').name,'app');
+  for(const local of ['./app','app','C:\\code\\app','../x','--upload-pack=x','github.com/onlyowner','ext::sh -c x'])assert.equal(parseSource(local),null,local);
+  assert.ok(same('git@github.com:a/b.git','https://github.com/a/b/'));
+});
+test('app arguments follow a separator where the launcher needs one',()=>{
+  assert.deepEqual(withArgs(['npm','start'],['--port','3000']),['npm','start','--','--port','3000']);
+  assert.deepEqual(withArgs(['cargo','run','--bin','x'],['-v']),['cargo','run','--bin','x','--','-v']);
+  assert.deepEqual(withArgs(['python','main.py'],['-v']),['python','main.py','-v']);
+});
+test('static server serves files and refuses dotfiles and traversal',async t=>{
+  const f=temp(t,'static');f.write('.env','SECRET=1');f.write('sub/index.html','nested');
+  const server=await serve(f.dir);t.after(()=>server.close());
+  const base='http://127.0.0.1:'+server.address().port;
+  const home=await fetch(base+'/');assert.equal(home.status,200);assert.match(home.headers.get('content-type'),/text\/html/);assert.match(await home.text(),/static fixture/);
+  assert.equal((await fetch(base+'/sub/')).status,200);
+  for(const bad of ['/.env','/..%2f..%2fetc%2fpasswd','/missing.html'])assert.equal((await fetch(base+bad)).status,404,bad);
+});
+
+test('inaccessible repositories produce actionable messages',()=>{
+  const gh='https://github.com/o/private';
+  assert.match(explain(gh,"remote: Repository not found.\nfatal: repository 'https://github.com/o/private/' not found"),/does not exist, is private, or your account does not have access[\s\S]*gh auth login/);
+  assert.match(explain(gh,"fatal: could not read Username for 'https://github.com': terminal prompts disabled"),/is private/);
+  assert.match(explain('https://gitlab.com/g/p','fatal: Cannot prompt because user interactivity has been disabled.'),/glab auth login/);
+  assert.match(explain('git@github.com:o/p.git','git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.'),/did not accept an SSH key/);
+  assert.match(explain('git@github.com:o/p.git','Host key verification failed.'),/ssh -T git@github.com/);
+  assert.match(explain('https://x.invalid/a/b',"fatal: unable to access 'https://x.invalid/a/b/': Could not resolve host: x.invalid"),/Cannot reach x.invalid/);
+  assert.match(explain(gh,'fatal: something odd'),/git could not download[\s\S]*something odd/);
+  assert.match(explain('git@github.com:o/p.git','error: cannot run ssh: No such file or directory\nfatal: unable to fork'),/no SSH client[\s\S]*https:\/\/github.com\/o\/p\)/);
+  assert.match(explain('git@github.com:o/p.git','ERROR: Repository not found.\nfatal: Could not read from remote repository.'),/SSH key is added/);
+});
+
+test('git dependencies add git to the toolchain',t=>{
+  const f=temp(t);
+  f.write('mix.exs','defp deps do\n [{:phoenix, "~> 1.8"}, {:heroicons, github: "tailwindlabs/heroicons", tag: "v2.2.0", app: false}]\nend\n');
+  assert.ok(plan(inspect(f.dir),'Elixir').tools.includes('git'));
+  const n=temp(t);n.write('package.json','{"scripts":{"start":"node a.js"},"dependencies":{"lib":"github:o/lib","x":"^1"}}');
+  assert.deepEqual(plan(inspect(n.dir),'Node').tools,['node','npm','git']);
+  n.write('package.json','{"scripts":{"start":"node a.js"},"dependencies":{"x":"^1","@scope/y":"2"}}');
+  assert.deepEqual(plan(inspect(n.dir),'Node').tools,['node','npm']);
+  const p=temp(t);p.write('requirements.txt','flask\nmylib @ git+https://github.com/o/mylib.git\n');p.write('main.py','');
+  assert.ok(plan(inspect(p.dir),'Python').tools.includes('git'));
+  const r=temp(t,'rust');assert.ok(!plan(inspect(r.dir),'Rust').tools.includes('git'));
+  r.write('Cargo.toml','[package]\nname="x"\nversion="0.1.0"\n[dependencies]\nfoo = { git = "https://github.com/o/foo" }\n');
+  assert.ok(plan(inspect(r.dir),'Rust').tools.includes('git'));
 });

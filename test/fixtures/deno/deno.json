@@ -1,0 +1,5 @@
+{
+  // Deno fixture
+  "tasks": { "start": "deno run main.ts" },
+  "imports": {},
+}
